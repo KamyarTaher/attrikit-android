@@ -25,7 +25,7 @@ and in your app module:
 
 ```kotlin
 dependencies {
-    implementation("com.github.KamyarTaher:attrikit-android:1.4.0")
+    implementation("com.github.KamyarTaher:attrikit-android:1.4.1")
 }
 ```
 
@@ -246,9 +246,14 @@ one hour. All methods are safe to call from any thread.
 | Advertising id (GAID) and App Set ID | only while consent is `TRACKING_GRANTED`: when the first open is built, at every start, and when tracking is granted after the first open; never if the user turned off or deleted the advertising id | Play services |
 | IAB TCF keys | whenever an event or first open is built, unless disabled | the app's default SharedPreferences |
 
-Everything the SDK itself persists is in the private preferences file `dev.attrkit.sdk`. No
-location, contacts, accounts or other apps' data are read. Locale tags are cut to
-language-script-region and every value is bounded to the ingest schema's caps before it is sent.
+Everything the SDK itself persists is in the private preferences file `dev.attrkit.sdk`. The SDK
+requests no location permission and reads no GPS position, contacts, accounts or other apps' data;
+the country in the table above is the device's `Locale` region setting. AttriKit's servers
+separately derive a country from the IP address each first open arrives from, and send it to
+connected Meta (as a SHA-256 hash) and Google (as a plain code) destinations; they also send the IP
+address and user agent to connected Meta, TikTok and Google destinations, Google's within its
+consent rules. Locale tags are cut to language-script-region and every value is bounded to the
+ingest schema's caps before it is sent.
 
 ## Development
 

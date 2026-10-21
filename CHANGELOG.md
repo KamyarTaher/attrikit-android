@@ -1,5 +1,15 @@
 # AttriKit for Android: changes
 
+## 1.4.1
+
+- **The README's privacy paragraph is corrected.** It said no location is read; it now says the
+  SDK requests no location permission and that the country it sends is the device's `Locale`
+  region, and it states what AttriKit's servers send connected destinations: a country derived from
+  the IP address of each first open (to Meta as a SHA-256 hash, to Google as a plain code), and the
+  IP address and user agent (to Meta, TikTok and Google, Google's within its consent rules).
+
+No API, wire or behaviour change. Upgrade by changing the dependency to `1.4.1`.
+
 ## 1.4.0
 
 - **The screen size and scale now describe the whole display.** The SDK used to send the size of the
