@@ -6,6 +6,7 @@ import dev.attrkit.core.AttributionResult
 import dev.attrkit.core.AttributionUpdate
 import dev.attrkit.core.ConsentState
 import dev.attrkit.core.DeletionResult
+import dev.attrkit.core.FunnelIdentity
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -33,12 +34,12 @@ fun interface DeletionCallback {
  * The core is built by the first job, on the worker thread, because building it reads the
  * persisted state from disk and that must not happen on the caller's (usually the main) thread.
  *
- * Four settings are different from every other call: the Google consent choices, the TCF switch
- * and the user id are all read by the first-open snapshot and the first identify, which
- * `core.start()` takes. A choice made before `start()`, or after it but before the worker reaches
- * it, must therefore be in force by then. Such choices are held in [pending] (last one wins) and
- * applied by the start job ahead of `core.start()`; once that job has drained them, later choices
- * are ordinary jobs.
+ * Five settings are different from every other call: the Google consent choices, the TCF switch,
+ * the user id and funnel identity are all read by the first-open snapshot and the first identify,
+ * which `core.start()` takes. A choice made before `start()`, or after it but before the worker
+ * reaches it, must therefore be in force by then. Such choices are held in [pending] (last one wins
+ * per field) and applied by the start job ahead of `core.start()`; once that job has drained them,
+ * later choices are ordinary jobs.
  *
  * Calls that block (`attribution`) never use the single worker: a wait of seconds there would stall
  * every delivery behind it. They run on a small bounded pool and answer on the main thread.
@@ -59,6 +60,8 @@ internal class AttriKitRuntime(
         var google: GoogleChoice? = null
         var userIdSet = false
         var userId: String? = null
+        var funnelIdentity: FunnelIdentity = FunnelIdentity()
+        var pendingPhone: String? = null
     }
 
     @Volatile private var core: AttriKitCore? = null
@@ -165,6 +168,56 @@ internal class AttriKitRuntime(
         pump.submit { refreshing { core().setUserID(userId) } }
     }
 
+    fun setFunnelIdentity(
+        email: String? = null,
+        phone: String? = null,
+        firstName: String? = null,
+        lastName: String? = null,
+        dateOfBirth: String? = null,
+        gender: String? = null,
+        defaultCountryCode: String? = null,
+    ) {
+        val explicitCountry = FunnelIdentity.normalizeCountryCode(defaultCountryCode)
+        val wantsDeferPhone = phone != null &&
+            explicitCountry == null &&
+            !FunnelIdentity.isExplicitInternationalPhone(phone)
+        val validDeferredPhone = if (wantsDeferPhone && phone != null && FunnelIdentity.isPlausibleLocalPhone(phone)) {
+            phone
+        } else {
+            null
+        }
+        val hashed = FunnelIdentity.from(
+            email = email,
+            phone = if (wantsDeferPhone) null else phone,
+            firstName = firstName,
+            lastName = lastName,
+            dateOfBirth = dateOfBirth,
+            gender = gender,
+            defaultCountryCode = explicitCountry,
+        )
+        if (hashed.isEmpty && validDeferredPhone == null) return
+        synchronized(lock) {
+            pending?.let { p ->
+                if (!hashed.isEmpty) {
+                    p.funnelIdentity = p.funnelIdentity.merge(hashed)
+                    if (hashed.phoneHash != null) p.pendingPhone = null
+                }
+                if (validDeferredPhone != null) {
+                    p.pendingPhone = validDeferredPhone
+                }
+                return
+            }
+        }
+        pump.submit {
+            refreshing {
+                core().setFunnelIdentity(
+                    incoming = hashed,
+                    phone = validDeferredPhone,
+                )
+            }
+        }
+    }
+
     fun setGoogleConsent(eea: Boolean, adUserData: Boolean, adPersonalization: Boolean) =
         googleChoice(GoogleChoice.Manual(eea, adUserData, adPersonalization))
 
@@ -191,6 +244,9 @@ internal class AttriKitRuntime(
         drained.tcfEnabled?.let(core::setTcfDataCollectionEnabled)
         drained.google?.let { apply(core, it) }
         if (drained.userIdSet) core.setUserID(drained.userId)
+        if (!drained.funnelIdentity.isEmpty || drained.pendingPhone != null) {
+            core.setFunnelIdentity(incoming = drained.funnelIdentity, phone = drained.pendingPhone)
+        }
     }
 
     private fun apply(core: AttriKitCore, choice: GoogleChoice) {

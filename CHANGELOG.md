@@ -1,5 +1,21 @@
 # AttriKit for Android: changes
 
+## 1.5.0 (2026-12-01)
+
+- **Client-side hashed funnel identity (`AttriKit.setFunnelIdentity`).** Pass optional `email`,
+  `phone`, `firstName`, `lastName`, `dateOfBirth`, `gender`, and `defaultCountryCode` before or
+  after `start`. `email`, `phone`, `firstName`, `lastName`, and `dateOfBirth` are normalized and
+  SHA-256 hashed on-device, `gender` is normalized to `"m"` or `"f"`, and `defaultCountryCode` is
+  an optional local phone-normalization hint; raw inputs never leave the device.
+- **Dual phone digests and local country-code fallback.** Phone numbers emit both an E.164 SHA-256
+  digest (`phone_hash`) and a digits-only SHA-256 digest (`phone_digits_hash`). Local numbers
+  without a leading `+` or `00` resolve through `defaultCountryCode`, falling back to the device
+  `Locale` region.
+- **Full JVM binary compatibility.** Existing 1.1.0 and 1.4.1 callers and `FirstOpenEnvelope`
+  constructors and `copy` methods continue to link unchanged.
+
+Upgrade by changing the dependency to `1.5.0`.
+
 ## 1.4.1
 
 - **The README's privacy paragraph is corrected.** It said no location is read; it now says the
@@ -14,10 +30,8 @@ No API, wire or behaviour change. Upgrade by changing the dependency to `1.4.1`.
 
 - **The screen size and scale now describe the whole display.** The SDK used to send the size of the
   app's window, which on most phones leaves out the navigation bar, and a scale rounded through a
-  float (a 411 dpi screen went out as 2.568749904632568). AttriKit compares them with what the
-  browser reports for the full screen at the click, so an Android install almost never agreed with
-  its click on screen. The SDK now sends the full display size and the exact scale, so the
-  comparison can match and add its evidence.
+  float (a 411 dpi screen went out as 2.568749904632568). The SDK now sends the full display size
+  and the exact scale.
 
 No API change. Upgrade by changing the dependency to `1.4.0`.
 

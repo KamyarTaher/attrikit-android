@@ -79,11 +79,16 @@ internal object StorageKeys {
     /// the install on a withdrawal or a deletion.
     const val USER_ID = "io.attrikit.user-id"
 
-    /// `<install epoch>\t<user id>` of the identify the server acknowledged, and of the one it
-    /// refused outright. Keyed on BOTH because a new epoch (a revocation) or a new id is a new fact
-    /// to deliver, and on nothing less because an identify for the same pair is one the server
-    /// already has. The refused marker is dropped at every launch, as FIRST_OPEN_REFUSED_EPOCH is,
-    /// so a server-side correction recovers it.
+    /// Client-side SHA-256 hashes (and normalized gender) from setFunnelIdentity. Raw PII is never
+    /// written here; persisted only while measurement is allowed and erased on withdrawal or deletion.
+    const val FUNNEL_IDENTITY = "io.attrikit.funnel-identity"
+
+    /// `<install epoch>\t<user id>` (or `<install epoch>\t<user id>\t<encoded funnel identity>`
+    /// when hashed funnel identity is present) of the identify the server acknowledged, and of the
+    /// one it refused outright. Keyed on the epoch and full identity tuple because a new epoch, a
+    /// new user id, or changed funnel hashes is a new fact to deliver, and on nothing less because
+    /// an identify for the same tuple is one the server already has. The refused marker is dropped
+    /// at every launch, as FIRST_OPEN_REFUSED_EPOCH is, so a server-side correction recovers it.
     const val IDENTIFY_DELIVERED = "io.attrikit.identify.delivered"
     const val IDENTIFY_REFUSED = "io.attrikit.identify.refused"
     const val IDENTIFY_RETRY = "io.attrikit.identify.retry"
@@ -121,7 +126,7 @@ internal object StorageKeys {
         FIRST_OPEN_PENDING_EPOCH, FIRST_OPEN_PENDING_BODY, FIRST_OPEN_SETTLED_EPOCH,
         FIRST_OPEN_REFUSED_EPOCH, FIRST_OPEN_RETRY, EVENT_QUEUE, EVENT_QUEUE_DISCARDED_AT, EVENT_RETRY,
         SESSION_INDEX, CONSENT_RECEIPT_PENDING, CONSENT_RECEIPT_RETRY, CONSENT_RECEIPT_IDEMPOTENCY,
-        CONSENT_RECEIPT_EPOCH, CONSENT_RECEIPT_ARCHIVE, USER_ID, IDENTIFY_DELIVERED, IDENTIFY_REFUSED,
+        CONSENT_RECEIPT_EPOCH, CONSENT_RECEIPT_ARCHIVE, USER_ID, FUNNEL_IDENTITY, IDENTIFY_DELIVERED, IDENTIFY_REFUSED,
         IDENTIFY_RETRY, DEVICE_IDS, DEVICE_IDS_DELIVERED, DEVICE_IDS_REFUSED, DEVICE_IDS_RETRY,
         TRACKING_STATE_ACKNOWLEDGED, TRACKING_RECEIPT_REFUSED, DELETION_TOMBSTONE, DELETION_RETRY,
     )

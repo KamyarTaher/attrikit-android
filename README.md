@@ -25,7 +25,7 @@ and in your app module:
 
 ```kotlin
 dependencies {
-    implementation("com.github.KamyarTaher:attrikit-android:1.4.1")
+    implementation("com.github.KamyarTaher:attrikit-android:1.5.0")
 }
 ```
 
@@ -82,11 +82,15 @@ installation id. The two manifest attributes take two different files, because
 ## Start
 
 Call `start` once, from `Application.onCreate`, with the consent the user has already given. `track`
-and `setConsent` before `start` are dropped. `setUserID`, `setGoogleConsent`, `clearGoogleConsent`,
-`setTcfDataCollectionEnabled` and `addAttributionListener` are held and take effect when `start` runs;
-every other call does nothing until then.
+and `setConsent` before `start` are dropped. `setUserID`, `setFunnelIdentity`, `setGoogleConsent`,
+`clearGoogleConsent`, `setTcfDataCollectionEnabled` and `addAttributionListener` are held and take
+effect when `start` runs; every other call does nothing until then.
 
 ```kotlin
+import android.app.Application
+import dev.attrkit.android.AttriKit
+import dev.attrkit.core.ConsentState
+
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
@@ -116,18 +120,44 @@ AttriKit.setConsent(ConsentState.TRACKING_GRANTED)
 ```
 
 The advertising id and App Set ID are read only under `TRACKING_GRANTED`: when the first open is
-built, at every `start`, and when tracking is granted. Most apps ask for tracking after onboarding, so
-their first open goes out without the ids. When tracking is granted later, by `setConsent` or by the
-consent you pass to a later `start`, the SDK records the grant with AttriKit and then sends both ids,
-so Google receives the advertising id for those installs too. Each pair is sent once, and again if
+built, at every `start`, and when tracking is granted. Android has no system prompt like Apple's
+App Tracking Transparency, so the SDK never decides this itself: `TRACKING_GRANTED` is passed by
+your app, from its own consent answer, and the SDK applies it. An app that passes
+`MEASUREMENT_GRANTED` and never `TRACKING_GRANTED` sends no advertising id and no App Set ID at all.
+An app whose consent already allows them when it starts passes `TRACKING_GRANTED` to `start`, and
+the first open carries both. When tracking is granted later, by `setConsent` or by the consent you
+pass to a later `start`, the SDK records the grant with AttriKit and then sends both ids, so those
+installs carry them too. Today the advertising id reaches Meta, on every event, and TikTok, on app
+events. Google receives the advertising id, or the App Set ID when there is none, only once it
+approves AttriKit as an app analytics provider; until then Google receives nothing. Each pair is sent once, and again if
 the user resets the advertising id. Lowering consent from `TRACKING_GRANTED` erases the ids from the
 device and records the change with AttriKit.
 
 ## Track events
 
 ```kotlin
-AttriKit.track("trial_started", mapOf("plan" to "annual", "price" to 4.99))
+AttriKit.track("trial_started", mapOf("plan" to "annual"))
+AttriKit.track("purchase", mapOf("value" to 4.99, "currency" to "USD"))
 ```
+
+Meta and TikTok optimise on standard events only, and AttriKit renames these canonical events on
+their web events (the default): `first_open` (sent by the SDK) to `Lead`; `trial_started` and
+`intro_started` to `StartTrial`; `subscription_started` and RevenueCat's `rc_trial_converted` to
+`Subscribe`; `purchase`, `purchase_completed` and `subscription_renewed` to `Purchase`;
+`paywall_viewed` to `ViewContent`; `paywall_plan_selected` to `InitiateCheckout`. Every other name
+arrives as a custom event, usable for reporting and audiences. A `Purchase` needs a numeric `value`
+of zero or more and an ISO 4217 `currency`: an event without both, a `price` key alone for example,
+keeps its own name and arrives as a custom event that value bidding cannot use. Each destination
+names one sender per event family (AttriKit's SDK, RevenueCat or your servers) and receives that
+family's events from it only. With RevenueCat connected, assign Purchases, Subscriptions and Refunds
+to RevenueCat in the destination's Event senders card, and Trials too, even when the app tracks
+`trial_started` itself: a trial's first paid renewal, `rc_trial_converted`, is a RevenueCat event of
+the trial family and a trial app's only `Subscribe`, and a destination whose Trials sender is the SDK
+never receives it (RevenueCat sends `trial_started` as well). A Meta destination whose credential sets `actionSource` to `app`, or a
+TikTok destination that sets `eventSource` to `app`, sends app events instead, under the canonical
+names, not renamed: the networks receive them as custom events, and a campaign that optimises only
+on a standard event gets none from them. Keep the website default unless the campaign is built on
+custom app events.
 
 The event name must match `^[a-z][a-z0-9_.-]{0,127}$`: lowercase, starting with a letter. Property
 values are `String`, `Boolean`, numbers or `null`. A property key may be at most 64 bytes, and a
@@ -154,9 +184,30 @@ AttriKit.setUserID("rc_app_user_id") // null or "" clears it
 ```
 
 Use the opaque id your backend knows the user by, for example RevenueCat's app user id, so a
-purchase recorded under it joins the install. An id over 256 bytes or containing `@` is refused (an
-email is not an opaque id) and the id already set stays. Like the Google calls below, it may be
-called before `start`.
+purchase recorded under it joins the install. Pass it again whenever it changes (after RevenueCat's
+`logIn` or `logOut`). An id over 256 bytes or containing `@` is refused (an email is not an opaque
+id) and the id already set stays. Like the Google calls below, it may be called before `start`.
+
+When a user supplies first-party funnel identity, pass it to `AttriKit.setFunnelIdentity`.
+`email`, `phone`, `firstName`, `lastName`, and `dateOfBirth` are normalized and SHA-256 hashed
+on-device, `gender` is normalized to `"m"` or `"f"`, and `defaultCountryCode` is an optional local
+phone-normalization hint; raw inputs never leave the device:
+
+```kotlin
+AttriKit.setFunnelIdentity(
+    email = "person@example.com",
+    phone = "+41 79 123 45 67",
+    firstName = "Jane",
+    lastName = "Doe",
+    dateOfBirth = "1990-05-14",
+    gender = "f",
+    defaultCountryCode = "CH",
+)
+```
+
+Phone numbers emit both E.164 (`phone_hash`) and digits-only (`phone_digits_hash`) SHA-256 digests;
+local numbers without a leading `+` or `00` fall back to `defaultCountryCode` and then the device
+`Locale` region. Like `setUserID`, it may be called before `start`.
 
 ## Attribution
 
@@ -250,10 +301,12 @@ Everything the SDK itself persists is in the private preferences file `dev.attrk
 requests no location permission and reads no GPS position, contacts, accounts or other apps' data;
 the country in the table above is the device's `Locale` region setting. AttriKit's servers
 separately derive a country from the IP address each first open arrives from, and send it to
-connected Meta (as a SHA-256 hash) and Google (as a plain code) destinations; they also send the IP
-address and user agent to connected Meta, TikTok and Google destinations, Google's within its
-consent rules. Locale tags are cut to language-script-region and every value is bounded to the
-ingest schema's caps before it is sent.
+connected Meta destinations (as a SHA-256 hash); they also send the IP address and user agent to
+connected Meta and TikTok destinations. Google receives nothing today: until it approves AttriKit as
+an app analytics provider, every Google upload is refused with `google_certification_required`.
+Once it does, Google also receives the country (as a plain code), the IP address within its consent
+rules, and the user agent. Locale tags are cut to language-script-region and every value is bounded
+to the ingest schema's caps before it is sent.
 
 ## Development
 

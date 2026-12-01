@@ -3,7 +3,7 @@ package dev.attrkit.core
 import java.time.Instant
 import java.util.UUID
 
-const val ATTRIKIT_ANDROID_SDK_VERSION = "1.4.1"
+const val ATTRIKIT_ANDROID_SDK_VERSION = "1.5.0"
 
 /**
  * Consent state machine:
@@ -130,11 +130,13 @@ data class FirstOpenEnvelope(
     val localSignalsConflict: Boolean = false,
     /** Google's DMA values when the first-open body was built; omitted from the JSON when null. */
     val dma: DmaConsent? = null,
+    /** Client-side hashed first-party funnel identity; serialized into `web_first_party` when non-empty. */
+    val funnelIdentity: FunnelIdentity? = null,
 ) {
     /**
      * 1.1.0's constructor, its default-argument bridge, and below its copy and copy$default: adding
-     * [dma] gave each a new JVM signature, and a binary compiled against 1.1.0 links to these by
-     * exact descriptor. Hidden, so Kotlin source resolves to the generated ones.
+     * [dma] and [funnelIdentity] gave each a new JVM signature, and a binary compiled against 1.1.0
+     * links to these by exact descriptor. Hidden, so Kotlin source resolves to the generated ones.
      */
     @Deprecated("The 1.1.0 constructor, kept so a binary compiled against 1.1.0 still links", level = DeprecationLevel.HIDDEN)
     constructor(
@@ -153,10 +155,37 @@ data class FirstOpenEnvelope(
         localSignalsConflict: Boolean = false,
     ) : this(
         installationId, installEpochId, occurredAt, appVersion, coarseContext, consent, playInstallReferrer,
-        deviceSignals, advertisingId, appSetId, localLineagePresent, localEpochPresent, localSignalsConflict, null,
+        deviceSignals, advertisingId, appSetId, localLineagePresent, localEpochPresent, localSignalsConflict,
+        null, null,
     )
 
-    /** 1.1.0's copy, which cannot name [dma] and so keeps it. */
+    /**
+     * 1.2.0..1.4.1's constructor and default-argument bridge, kept so binaries compiled before
+     * [funnelIdentity] was added still link by exact descriptor.
+     */
+    @Deprecated("The 1.4.1 constructor, kept so a binary compiled against 1.4.1 still links", level = DeprecationLevel.HIDDEN)
+    constructor(
+        installationId: UUID,
+        installEpochId: UUID,
+        occurredAt: Instant,
+        appVersion: String,
+        coarseContext: CoarseContext,
+        consent: ConsentState,
+        playInstallReferrer: PlayInstallReferrer? = null,
+        deviceSignals: DeviceSignals? = null,
+        advertisingId: UUID? = null,
+        appSetId: UUID? = null,
+        localLineagePresent: Boolean,
+        localEpochPresent: Boolean,
+        localSignalsConflict: Boolean = false,
+        dma: DmaConsent? = null,
+    ) : this(
+        installationId, installEpochId, occurredAt, appVersion, coarseContext, consent, playInstallReferrer,
+        deviceSignals, advertisingId, appSetId, localLineagePresent, localEpochPresent, localSignalsConflict,
+        dma, null,
+    )
+
+    /** 1.1.0's copy, which cannot name [dma] or [funnelIdentity] and so keeps both. */
     @Deprecated("The 1.1.0 copy, kept so a binary compiled against 1.1.0 still links", level = DeprecationLevel.HIDDEN)
     fun copy(
         installationId: UUID = this.installationId,
@@ -174,7 +203,31 @@ data class FirstOpenEnvelope(
         localSignalsConflict: Boolean = this.localSignalsConflict,
     ): FirstOpenEnvelope = FirstOpenEnvelope(
         installationId, installEpochId, occurredAt, appVersion, coarseContext, consent, playInstallReferrer,
-        deviceSignals, advertisingId, appSetId, localLineagePresent, localEpochPresent, localSignalsConflict, dma,
+        deviceSignals, advertisingId, appSetId, localLineagePresent, localEpochPresent, localSignalsConflict,
+        dma, funnelIdentity,
+    )
+
+    /** 1.2.0..1.4.1's copy, which cannot name [funnelIdentity] and so keeps it. */
+    @Deprecated("The 1.4.1 copy, kept so a binary compiled against 1.4.1 still links", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        installationId: UUID = this.installationId,
+        installEpochId: UUID = this.installEpochId,
+        occurredAt: Instant = this.occurredAt,
+        appVersion: String = this.appVersion,
+        coarseContext: CoarseContext = this.coarseContext,
+        consent: ConsentState = this.consent,
+        playInstallReferrer: PlayInstallReferrer? = this.playInstallReferrer,
+        deviceSignals: DeviceSignals? = this.deviceSignals,
+        advertisingId: UUID? = this.advertisingId,
+        appSetId: UUID? = this.appSetId,
+        localLineagePresent: Boolean = this.localLineagePresent,
+        localEpochPresent: Boolean = this.localEpochPresent,
+        localSignalsConflict: Boolean = this.localSignalsConflict,
+        dma: DmaConsent? = this.dma,
+    ): FirstOpenEnvelope = FirstOpenEnvelope(
+        installationId, installEpochId, occurredAt, appVersion, coarseContext, consent, playInstallReferrer,
+        deviceSignals, advertisingId, appSetId, localLineagePresent, localEpochPresent, localSignalsConflict,
+        dma, funnelIdentity,
     )
 
     fun toJson(): String = Json.stringify(toJsonValue())
@@ -199,6 +252,9 @@ data class FirstOpenEnvelope(
         }
         deviceSignals?.toJsonValue()?.takeIf { it.isNotEmpty() }?.let {
             json["device_signals"] = it
+        }
+        funnelIdentity?.toJsonValue()?.takeIf { it.isNotEmpty() }?.let {
+            json["web_first_party"] = it
         }
         advertisingId?.let { json["idfa"] = it.toString().lowercase() }
         appSetId?.let { json["idfv"] = it.toString().lowercase() }

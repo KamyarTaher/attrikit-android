@@ -42,7 +42,7 @@ class AttriKitRuntimeTest {
         }
     }
 
-    private class Harness(tcf: TcfPreferences) {
+    private class Harness(tcf: TcfPreferences, countryCode: String? = null) {
         val firstOpenBodies = CopyOnWriteArrayList<String>()
         val firstOpenSeen = CountDownLatch(1)
         val identifyBodies = CopyOnWriteArrayList<String>()
@@ -56,7 +56,7 @@ class AttriKitRuntimeTest {
         val factory: () -> AttriKitCore = {
             built = true
             AttriKitCore(
-                configuration = CoreConfiguration("https://ingest.example.test", "1.0", CoarseContext()),
+                configuration = CoreConfiguration("https://ingest.example.test", "1.0", CoarseContext(countryCode = countryCode)),
                 store = store,
                 clock = SystemClock,
                 transport = { request: HttpRequest ->
@@ -475,6 +475,86 @@ class AttriKitRuntimeTest {
     fun startRefusesAContextWithNoApplicationContextOnTheCallersThread() {
         org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
             AttriKit.start(android.content.ContextWrapper(null), apiKey, ConsentState.MEASUREMENT_GRANTED)
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun funnelIdentitySetBeforeStartMergesAndLandsInFirstOpenUsingCoarseContextCountry() {
+        val h = Harness(tcf, countryCode = "CH")
+        val runtime = AttriKitRuntime()
+        runtime.setFunnelIdentity(email = "User@Example.com", firstName = "Émilie")
+        runtime.setFunnelIdentity(phone = "079 123 45 67", gender = "Female")
+        runtime.start(h.factory, apiKey, ConsentState.MEASUREMENT_GRANTED)
+
+        val body = firstOpen(h)
+        assertTrue(body.contains(""""web_first_party":"""))
+        assertTrue(body.contains(""""email_hash":"b4c9a289323b21a01c3e940f150eb9b8c542587f1abfd8f0e1cc1ffc5e475514""""))
+        assertTrue(body.contains(""""first_name_hash":"8866a6cf193c843044c3591678350063d2cbc660e40559995cb9343bb15f36ae""""))
+        assertTrue(body.contains(""""phone_hash":"${dev.attrkit.core.FunnelIdentity.from(phone = "+41791234567").phoneHash}""""))
+        assertTrue(body.contains(""""gender":"f""""))
+        assertFalse("raw email must not appear on the wire", body.contains("User@Example.com", ignoreCase = true))
+        assertFalse("raw phone must not appear on the wire", body.contains("079"))
+    }
+
+    @Test(timeout = 10_000)
+    fun funnelIdentitySetAfterStartSendsIdentifyWithMergedHashes() {
+        val h = Harness(tcf, countryCode = "US")
+        val runtime = AttriKitRuntime()
+        runtime.start(h.factory, apiKey, ConsentState.MEASUREMENT_GRANTED)
+        firstOpen(h)
+
+        runtime.setFunnelIdentity(email = "User@Example.com", phone = "(415) 555-0132")
+        assertTrue("no identify was sent", h.identifySeen.await(3, TimeUnit.SECONDS))
+        settled(runtime)
+
+        val identify = h.identifyBodies.single()
+        assertTrue(identify.contains(""""email_hash":"b4c9a289323b21a01c3e940f150eb9b8c542587f1abfd8f0e1cc1ffc5e475514""""))
+        assertTrue(identify.contains(""""phone_hash":"9e1919ad78a34fd67a84bfbcf2fea14074065517bea32e92924771c3f92e5462""""))
+        assertTrue(identify.contains(""""phone_digits_hash":"11072303eb5c8cb5c5a1ebb762f11b37b07131265b46fdfe1276196bfbd3ca51""""))
+        assertFalse(identify.contains("User@Example.com", ignoreCase = true))
+        assertFalse(identify.contains("415"))
+    }
+
+    @Test(timeout = 10_000)
+    fun preStartDeferredPhoneUsesLatestValidAndRespectsDeniedConsent() {
+        // 1. Latest valid deferred phone wins; invalid phone after it is ignored; explicit phone overrides it.
+        run {
+            val h = Harness(tcf, countryCode = "CH")
+            val runtime = AttriKitRuntime()
+            runtime.setFunnelIdentity(phone = "079 111 11 11")
+            runtime.setFunnelIdentity(phone = "079 222 22 22")
+            runtime.setFunnelIdentity(phone = "not-a-phone")
+            runtime.setFunnelIdentity(phone = "123")
+            runtime.start(h.factory, apiKey, ConsentState.MEASUREMENT_GRANTED)
+
+            val body = firstOpen(h)
+            val expectedHash = dev.attrkit.core.FunnelIdentity.from(phone = "+41792222222").phoneHash
+            assertTrue("expected second valid phone to win: $body", body.contains(""""phone_hash":"$expectedHash""""))
+        }
+
+        // 2. Explicit international phone set after a local deferred phone overrides the deferred phone.
+        run {
+            val h = Harness(tcf, countryCode = "CH")
+            val runtime = AttriKitRuntime()
+            runtime.setFunnelIdentity(phone = "079 111 11 11")
+            runtime.setFunnelIdentity(phone = "+14155550132")
+            runtime.start(h.factory, apiKey, ConsentState.MEASUREMENT_GRANTED)
+
+            val body = firstOpen(h)
+            assertTrue(body.contains(""""phone_hash":"9e1919ad78a34fd67a84bfbcf2fea14074065517bea32e92924771c3f92e5462""""))
+        }
+
+        // 3. Deferred phone set before start(DENIED) never persists or sends anything.
+        run {
+            val h = Harness(tcf, countryCode = "CH")
+            val runtime = AttriKitRuntime()
+            runtime.setFunnelIdentity(email = "User@Example.com", phone = "079 123 45 67")
+            runtime.start(h.factory, apiKey, ConsentState.DENIED)
+            settled(runtime)
+
+            assertEquals(0, h.firstOpenBodies.size)
+            assertEquals(0, h.identifyBodies.size)
+            assertNull(h.store.get("io.attrikit.funnel-identity"))
         }
     }
 }

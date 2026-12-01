@@ -132,6 +132,7 @@ internal data class IdentifyEnvelope(
     val customerUserID: String? = null,
     val advertisingId: UUID? = null,
     val appSetId: UUID? = null,
+    val funnelIdentity: FunnelIdentity? = null,
 ) {
     fun toJson(): String = Json.stringify(
         linkedMapOf<String, Any?>(
@@ -141,6 +142,15 @@ internal data class IdentifyEnvelope(
             "occurred_at" to occurredAt.toWireTimestamp(),
         ).also { json ->
             customerUserID?.let { json["customer_user_id"] = it }
+            funnelIdentity?.let { identity ->
+                identity.emailHash?.let { json["email_hash"] = it }
+                identity.phoneHash?.let { json["phone_hash"] = it }
+                identity.phoneDigitsHash?.let { json["phone_digits_hash"] = it }
+                identity.firstNameHash?.let { json["first_name_hash"] = it }
+                identity.lastNameHash?.let { json["last_name_hash"] = it }
+                identity.dobHash?.let { json["dob_hash"] = it }
+                identity.gender?.let { json["gender"] = it }
+            }
             advertisingId?.let { json["idfa"] = it.toString().lowercase() }
             appSetId?.let { json["idfv"] = it.toString().lowercase() }
         },

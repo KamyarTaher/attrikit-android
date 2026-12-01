@@ -78,6 +78,11 @@ class AttriKitCore(
     /// completed deletion.
     private var userId: String? = null
 
+    /// Client-side hashed first-party funnel identity set with setFunnelIdentity. Held in memory
+    /// before measurement is allowed and persisted (hashes only, never raw PII) once it is;
+    /// cleared on a denial, a revocation and a completed deletion.
+    private var funnelIdentity: FunnelIdentity = FunnelIdentity()
+
     /// The epoch whose advertising ids this process has read, so a launch reads them once. Cleared
     /// when tracking consent is lost, so the next grant reads them again.
     private var deviceIdsReadEpoch: String? = null
@@ -149,7 +154,9 @@ class AttriKitCore(
     private data class IdentifyAttempt(
         val request: HttpRequest,
         val epoch: String,
-        val userId: String,
+        val userId: String?,
+        val funnelIdentity: FunnelIdentity,
+        val marker: String,
         val retry: RetryState?,
         val now: Instant,
     )
@@ -442,6 +449,9 @@ class AttriKitCore(
                 .replace(advertisingIdJsonPattern, "")
                 .replace(appSetIdJsonPattern, "")
         }
+        if (!current.allowsMeasurement) {
+            rewritten = rewritten.replace(webFirstPartyJsonPattern, "")
+        }
         return if (rewritten != pending) rewritten else null
     }
 
@@ -632,6 +642,16 @@ class AttriKitCore(
         // previous launch stored is the user's. The iOS SDK reads it the same way.
         val held = userId
         if (held != null) store.write(mapOf(StorageKeys.USER_ID to held)) else userId = store.get(StorageKeys.USER_ID)
+        val storedFunnel = FunnelIdentity.decode(store.get(StorageKeys.FUNNEL_IDENTITY))
+        val mergedFunnel = (storedFunnel ?: FunnelIdentity()).merge(funnelIdentity)
+        funnelIdentity = mergedFunnel
+        if (!mergedFunnel.isEmpty && mergedFunnel != storedFunnel) {
+            val funnelWrites = mutableMapOf<String, String?>(StorageKeys.FUNNEL_IDENTITY to mergedFunnel.encode())
+            if (store.get(StorageKeys.IDENTIFY_RETRY) != null) {
+                funnelWrites[StorageKeys.IDENTIFY_RETRY] = null
+            }
+            store.write(funnelWrites)
+        }
         val pending = buffered.toList()
         buffered.clear()
         pending.forEach {
@@ -737,6 +757,7 @@ class AttriKitCore(
                 localLineagePresent = current.localLineagePresent,
                 localEpochPresent = current.localEpochPresent,
                 dma = dmaConsent(),
+                funnelIdentity = funnelIdentity.takeUnless { it.isEmpty },
             )
             // This launch's read of the identifiers as well, so refreshDeviceIdentifiers does not
             // ask Play a second time.
@@ -867,6 +888,12 @@ class AttriKitCore(
             )
             if (carried.gaid != null || carried.appSetId != null) {
                 writes[StorageKeys.DEVICE_IDS_DELIVERED] = carried.encode()
+            }
+        }
+        if (consent.allowsMeasurement) {
+            val carriedFunnel = FunnelIdentity.fromJsonObject(json["web_first_party"] as? Map<*, *>)
+            if (carriedFunnel != null && !carriedFunnel.isEmpty && store.get(StorageKeys.IDENTIFY_DELIVERED) == null) {
+                writes[StorageKeys.IDENTIFY_DELIVERED] = identifyMarker(epoch, null, carriedFunnel)
             }
         }
         return writes
@@ -1313,8 +1340,9 @@ class AttriKitCore(
      *   does, and is retried by [work] on the first-open ladder.
      *
      * The advertising id and App Set ID go in an identify of their own (see
-     * [submitDeviceIdentifiersIfDue]). The funnel hashes and the exact link token the iOS SDK adds
-     * to the same request have no Android source in this core and are not sent.
+     * [submitDeviceIdentifiersIfDue]). Hashed funnel identity set via [setFunnelIdentity] travels
+     * in the same identify request when present; the exact link token the iOS SDK adds has no
+     * Android source in this core and is not sent.
      */
     fun setUserID(userId: String?): WorkResult {
         applySetUserID(userId)
@@ -1339,15 +1367,87 @@ class AttriKitCore(
         store.write(mapOf(StorageKeys.USER_ID to sanitized))
     }
 
+    /**
+     * Attaches first-party user identity (email, phone, name, date of birth, gender) for
+     * ad-network advanced matching. Inputs are normalized and SHA-256 hashed on the device; raw
+     * values are never persisted or transmitted.
+     *
+     * - Partial calls merge into any previously set identity (calling with `email` then later with
+     *   `phone` keeps `emailHash`). Invalid or empty fields are ignored without clearing valid ones.
+     * - Before first-open, the hashes are included in `first-open`'s `web_first_party`; after
+     *   first-open, any addition or change triggers `POST v1/ingest/identify` on the first-open
+     *   retry ladder.
+     * - Without measurement consent the hashes are held in memory only and nothing is stored or
+     *   sent; a denial, revocation, or completed deletion erases them.
+     */
+    fun setFunnelIdentity(
+        email: String? = null,
+        phone: String? = null,
+        firstName: String? = null,
+        lastName: String? = null,
+        dateOfBirth: String? = null,
+        gender: String? = null,
+        defaultCountryCode: String? = null,
+    ): WorkResult {
+        val effectiveCountry = FunnelIdentity.normalizeCountryCode(defaultCountryCode)
+            ?: FunnelIdentity.normalizeCountryCode(configuration.coarseContext.countryCode)
+        val incoming = FunnelIdentity.from(
+            email = email,
+            phone = phone,
+            firstName = firstName,
+            lastName = lastName,
+            dateOfBirth = dateOfBirth,
+            gender = gender,
+            defaultCountryCode = effectiveCountry,
+        )
+        return setFunnelIdentity(incoming)
+    }
+
+    internal fun setFunnelIdentity(
+        incoming: FunnelIdentity,
+        phone: String? = null,
+        defaultCountryCode: String? = null,
+    ): WorkResult {
+        val combined = if (phone != null) {
+            val effectiveCountry = FunnelIdentity.normalizeCountryCode(defaultCountryCode)
+                ?: FunnelIdentity.normalizeCountryCode(configuration.coarseContext.countryCode)
+            incoming.merge(FunnelIdentity.from(phone = phone, defaultCountryCode = effectiveCountry))
+        } else {
+            incoming
+        }
+        applySetFunnelIdentity(combined)
+        return work()
+    }
+
+    /// The state half of setFunnelIdentity(); see applyStart().
+    @Synchronized
+    private fun applySetFunnelIdentity(incoming: FunnelIdentity) {
+        if (incoming.isEmpty || deletionPending) return
+        val merged = funnelIdentity.merge(incoming)
+        val changed = merged != funnelIdentity
+        funnelIdentity = merged
+        // Before start() (apiKey == null) or without measurement consent, hold hashes in memory
+        // only so beginMeasurement() merges them with any persisted record on start() instead of
+        // clobbering stored fields or persisting before start() decides consent.
+        if (apiKey == null || !consent.allowsMeasurement) return
+        val writes = mutableMapOf<String, String?>(StorageKeys.FUNNEL_IDENTITY to merged.encode())
+        if (changed && store.get(StorageKeys.IDENTIFY_RETRY) != null) {
+            writes[StorageKeys.IDENTIFY_RETRY] = null
+        }
+        store.write(writes)
+    }
+
     /// Everything the SDK kept about WHO the user is and what was learned about them, dropped when
-    /// consent is withdrawn. The user id and the markers that quote it go together: a delivered
-    /// marker left behind would keep the id on disk after the user said no.
+    /// consent is withdrawn. The user id, funnel hashes and the markers that quote them go
+    /// together: a delivered marker left behind would keep them on disk after the user said no.
     private fun eraseUserStateOnWithdrawal() {
         userId = null
+        funnelIdentity = FunnelIdentity()
         deviceIdsReadEpoch = null
         store.write(
             mapOf(
                 StorageKeys.USER_ID to null,
+                StorageKeys.FUNNEL_IDENTITY to null,
                 StorageKeys.IDENTIFY_DELIVERED to null,
                 StorageKeys.IDENTIFY_REFUSED to null,
                 StorageKeys.IDENTIFY_RETRY to null,
@@ -1364,12 +1464,14 @@ class AttriKitCore(
             val key = apiKey ?: return null
             if (!consent.allowsMeasurement || deletionPending) return null
             val current = identity ?: return null
-            val id = userId ?: return null
+            val id = userId
+            val funnel = funnelIdentity
+            if (id == null && funnel.isEmpty) return null
             val epoch = current.installEpochId.toString().lowercase()
             // identify mutates an occurrence the server only has once first-open registered it; before
             // that the API answers unknown_install_epoch, so the send waits rather than failing.
             if (store.get(StorageKeys.FIRST_OPEN_SETTLED_EPOCH) != epoch) return null
-            val marker = "$epoch\t$id"
+            val marker = identifyMarker(epoch, id, funnel)
             if (store.get(StorageKeys.IDENTIFY_DELIVERED) == marker) return null
             if (store.get(StorageKeys.IDENTIFY_REFUSED) == marker) return null
             val retry = RetryState.decode(store.get(StorageKeys.IDENTIFY_RETRY))
@@ -1378,11 +1480,19 @@ class AttriKitCore(
             IdentifyAttempt(
                 request = RequestFactory(configuration.endpoint, key, ids).post(
                     "v1/ingest/identify",
-                    IdentifyEnvelope(current.installationId, current.installEpochId, now, id).toJson(),
+                    IdentifyEnvelope(
+                        installationId = current.installationId,
+                        installEpochId = current.installEpochId,
+                        occurredAt = now,
+                        customerUserID = id,
+                        funnelIdentity = funnel.takeUnless { it.isEmpty },
+                    ).toJson(),
                     ids.next().toString().lowercase(),
                 ),
                 epoch = epoch,
                 userId = id,
+                funnelIdentity = funnel,
+                marker = marker,
                 retry = retry,
                 now = now,
             )
@@ -1390,16 +1500,17 @@ class AttriKitCore(
         val response = runCatching { transport.execute(attempt.request) }.getOrNull()
         val status = response?.statusCode
         return synchronized(this) {
-            // The answer describes the pair that was SENT. A withdrawal while it was in flight erased
-            // the id (and a revocation rotated the epoch), so it no longer matches and nothing is
-            // written: least of all a marker quoting the id that was just erased. deleteData holds
+            // The answer describes the identity that was SENT. A withdrawal while it was in flight
+            // erased it (and a revocation rotated the epoch), so it no longer matches and nothing is
+            // written: least of all a marker quoting what was just erased. deleteData holds
             // `worker`, as this drain does, so a deletion cannot begin while a request is out.
             if (userId != attempt.userId ||
+                funnelIdentity != attempt.funnelIdentity ||
                 identity?.installEpochId?.toString()?.lowercase() != attempt.epoch
             ) {
-                return clock.now()
+                return if (!consent.allowsMeasurement || deletionPending) null else clock.now()
             }
-            val marker = "${attempt.epoch}\t${attempt.userId}"
+            val marker = attempt.marker
             when {
                 status != null && status in 200..299 -> {
                     store.write(
@@ -1602,6 +1713,7 @@ class AttriKitCore(
 
     private fun haltForPendingDeletion() {
         deletionPending = true
+        funnelIdentity = FunnelIdentity()
         buffered.clear()
         activeSession = null
         lastSessionEndedAt = null
@@ -1652,6 +1764,7 @@ class AttriKitCore(
         buffered.clear()
         identity = null
         userId = null
+        funnelIdentity = FunnelIdentity()
         deviceIdsReadEpoch = null
         activeSession = null
         lastSessionEndedAt = null
@@ -2082,6 +2195,11 @@ class AttriKitCore(
         private val appSetIdJsonPattern = Regex(
             ""","idfv":"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"""",
         )
+        private val webFirstPartyJsonPattern = Regex(""","web_first_party":\{[^}]*\}""")
+
+        private fun identifyMarker(epoch: String, userId: String?, funnelIdentity: FunnelIdentity): String =
+            if (funnelIdentity.isEmpty) "$epoch\t${userId.orEmpty()}"
+            else "$epoch\t${userId.orEmpty()}\t${funnelIdentity.encode()}"
         private val eventNamePattern = Regex("^[a-z][a-z0-9_.-]{0,127}$")
         private val forbiddenPropertyKey =
             Regex("email|e-mail|phone|mobile|address|name", RegexOption.IGNORE_CASE)

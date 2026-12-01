@@ -111,6 +111,34 @@ object AttriKit {
     }
 
     /**
+     * Attaches first-party user identity for ad-network advanced matching. Inputs are normalized
+     * and SHA-256 hashed on the device; raw values are never persisted or transmitted. Partial
+     * calls merge into any previously set identity. May be called before [start]; values set
+     * before [start] are included in the first-open request.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun setFunnelIdentity(
+        email: String? = null,
+        phone: String? = null,
+        firstName: String? = null,
+        lastName: String? = null,
+        dateOfBirth: String? = null,
+        gender: String? = null,
+        defaultCountryCode: String? = null,
+    ) {
+        runtime.setFunnelIdentity(
+            email = email,
+            phone = phone,
+            firstName = firstName,
+            lastName = lastName,
+            dateOfBirth = dateOfBirth,
+            gender = gender,
+            defaultCountryCode = defaultCountryCode,
+        )
+    }
+
+    /**
      * Asks for this install's attribution and answers on the main thread, after at most
      * [timeoutMillis] (capped at 60 s). A provisional answer is returned as it is. Waiting happens
      * on a small background pool, never the SDK's delivery thread. Answers
