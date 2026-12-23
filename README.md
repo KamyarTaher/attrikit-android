@@ -25,7 +25,7 @@ and in your app module:
 
 ```kotlin
 dependencies {
-    implementation("com.github.KamyarTaher:attrikit-android:1.5.0")
+    implementation("com.github.KamyarTaher:attrikit-android:1.6.0")
 }
 ```
 
@@ -82,9 +82,10 @@ installation id. The two manifest attributes take two different files, because
 ## Start
 
 Call `start` once, from `Application.onCreate`, with the consent the user has already given. `track`
-and `setConsent` before `start` are dropped. `setUserID`, `setFunnelIdentity`, `setGoogleConsent`,
-`clearGoogleConsent`, `setTcfDataCollectionEnabled` and `addAttributionListener` are held and take
-effect when `start` runs; every other call does nothing until then.
+and `setConsent` before `start` are dropped. `setUserID`, `setFunnelIdentity`, `resetUser`,
+`setGoogleConsent`, `clearGoogleConsent`, `setTcfDataCollectionEnabled` and `addAttributionListener`
+are held and take effect when `start` runs, the ones about the user in the order you made them; every
+other call does nothing until then.
 
 ```kotlin
 import android.app.Application
@@ -188,6 +189,12 @@ purchase recorded under it joins the install. Pass it again whenever it changes 
 `logIn` or `logOut`). An id over 256 bytes or containing `@` is refused (an email is not an opaque
 id) and the id already set stays. Like the Google calls below, it may be called before `start`.
 
+Give each person one stable id, and never pass an id of your own for a guest: once two different ids
+have been set on one phone, AttriKit cannot tell whose the values below are and sends none of them
+for that phone. RevenueCat's anonymous ids do not count. After a sign-out, the events of a guest or of
+a RevenueCat anonymous id can still be matched with the values AttriKit already received for the
+person before, until another user id is set.
+
 When a user supplies first-party funnel identity, pass it to `AttriKit.setFunnelIdentity`.
 `email`, `phone`, `firstName`, `lastName`, and `dateOfBirth` are normalized and SHA-256 hashed
 on-device, `gender` is normalized to `"m"` or `"f"`, and `defaultCountryCode` is an optional local
@@ -208,6 +215,12 @@ AttriKit.setFunnelIdentity(
 Phone numbers emit both E.164 (`phone_hash`) and digits-only (`phone_digits_hash`) SHA-256 digests;
 local numbers without a leading `+` or `00` fall back to `defaultCountryCode` and then the device
 `Locale` region. Like `setUserID`, it may be called before `start`.
+
+These values belong to the user id they were set with, and another user's id never travels with them.
+When someone signs in, call `setUserID` first and `setFunnelIdentity` after it. Values set before the
+first user id, or under one of RevenueCat's anonymous ids, are linked to the account's id that
+follows. When someone signs out, call `AttriKit.resetUser()`: it forgets the user id and those values
+on the device, keeps the install and its attribution, and sends nothing.
 
 ## Attribution
 

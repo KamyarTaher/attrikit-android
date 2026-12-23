@@ -73,15 +73,20 @@ class AttriKitCore(
     private var lastSessionIndex: Int? = null
     private var readsTcf = true
 
-    /// The id the host set with setUserID. Held in memory before measurement is allowed and
-    /// persisted once it is, exactly as the iOS SDK does; cleared on a denial, a revocation and a
-    /// completed deletion.
-    private var userId: String? = null
+    /// The id the host set with setUserID and the client-side hashes set with setFunnelIdentity, as
+    /// one value: see [UserIdentity]. Held in memory before measurement is allowed and persisted
+    /// (hashes only, never raw PII) once it is, exactly as the iOS SDK does; cleared on a denial, a
+    /// revocation and a completed deletion.
+    private var user = UserIdentity()
 
-    /// Client-side hashed first-party funnel identity set with setFunnelIdentity. Held in memory
-    /// before measurement is allowed and persisted (hashes only, never raw PII) once it is;
-    /// cleared on a denial, a revocation and a completed deletion.
-    private var funnelIdentity: FunnelIdentity = FunnelIdentity()
+    /// Whether [user] stands on the record an earlier launch stored. Until it does, what the host says
+    /// is kept in [identityCalls] too, in order, and replayed on that record by beginMeasurement(),
+    /// which it must not overwrite: a sign-out followed by another person's email cannot be told from
+    /// the email alone once they are collapsed into one value.
+    private var userLoaded = false
+    private val identityCalls = mutableListOf<(UserIdentity) -> UserIdentity>()
+    private val userId: String? get() = user.userId
+    private val funnelIdentity: FunnelIdentity get() = user.presentHashes
 
     /// The epoch whose advertising ids this process has read, so a launch reads them once. Cleared
     /// when tracking consent is lost, so the next grant reads them again.
@@ -315,7 +320,15 @@ class AttriKitCore(
     @Synchronized
     private fun applyConsent(newConsent: ConsentState): Boolean {
         val previous = consent
-        if (previous == newConsent) return false
+        if (previous == newConsent) {
+            // Said again at a launch that found it on disk: what the host gave before it goes, as the
+            // first time.
+            if (newConsent == ConsentState.DENIED || newConsent == ConsentState.REVOKED) {
+                forgetUser()
+                buffered.clear()
+            }
+            return false
+        }
         if (identity == null && previous.allowsMeasurement &&
             (newConsent == ConsentState.DENIED || newConsent == ConsentState.REVOKED)
         ) {
@@ -592,7 +605,9 @@ class AttriKitCore(
             if (!measuring) return synchronized(this) { currentWorkResult(receiptNext) }
             ensureFirstOpenSnapshot()
             val firstNext = submitFirstOpenIfDue()
-            val identifyNext = minInstant(submitIdentifyIfDue(), submitDeviceIdentifiersIfDue())
+            // The server learns who signed in before it receives what they did, so an identify waiting
+            // out its backoff is tried once more ahead of the events about to leave.
+            val identifyNext = minInstant(submitIdentifyIfDue(early = eventsAreDue()), submitDeviceIdentifiersIfDue())
             val eventNext = flushEventsIfDue()
             val pollNext = pollAttributionIfDue()
             return synchronized(this) {
@@ -640,18 +655,13 @@ class AttriKitCore(
         identity = identities.initialize()
         // The id the host set before measurement was allowed is persisted now; with none, the one a
         // previous launch stored is the user's. The iOS SDK reads it the same way.
-        val held = userId
-        if (held != null) store.write(mapOf(StorageKeys.USER_ID to held)) else userId = store.get(StorageKeys.USER_ID)
-        val storedFunnel = FunnelIdentity.decode(store.get(StorageKeys.FUNNEL_IDENTITY))
-        val mergedFunnel = (storedFunnel ?: FunnelIdentity()).merge(funnelIdentity)
-        funnelIdentity = mergedFunnel
-        if (!mergedFunnel.isEmpty && mergedFunnel != storedFunnel) {
-            val funnelWrites = mutableMapOf<String, String?>(StorageKeys.FUNNEL_IDENTITY to mergedFunnel.encode())
-            if (store.get(StorageKeys.IDENTIFY_RETRY) != null) {
-                funnelWrites[StorageKeys.IDENTIFY_RETRY] = null
-            }
-            store.write(funnelWrites)
-        }
+        // Always the record, also when [user] is loaded: what the host said while measurement was off
+        // never reached it.
+        val stored = UserIdentity.stored(store)
+        if (!userLoaded) user = identityCalls.fold(stored) { current, call -> call(current) }
+        identityCalls.clear()
+        userLoaded = true
+        store.write(userWrites(previous = stored))
         val pending = buffered.toList()
         buffered.clear()
         pending.forEach {
@@ -892,7 +902,11 @@ class AttriKitCore(
         }
         if (consent.allowsMeasurement) {
             val carriedFunnel = FunnelIdentity.fromJsonObject(json["web_first_party"] as? Map<*, *>)
-            if (carriedFunnel != null && !carriedFunnel.isEmpty && store.get(StorageKeys.IDENTIFY_DELIVERED) == null) {
+            // Only while it still describes who is present: someone who left during the request must not
+            // be written back.
+            if (carriedFunnel != null && !carriedFunnel.isEmpty && userId == null && carriedFunnel == funnelIdentity &&
+                store.get(StorageKeys.IDENTIFY_DELIVERED) == null
+            ) {
                 writes[StorageKeys.IDENTIFY_DELIVERED] = identifyMarker(epoch, null, carriedFunnel)
             }
         }
@@ -919,6 +933,19 @@ class AttriKitCore(
         val state = RetryState(attempt, firstAttemptAt, now.plusSeconds(seconds))
         store.write(mapOf(StorageKeys.FIRST_OPEN_RETRY to state.encode()))
         return state.nextAttemptAt
+    }
+
+    private fun retryIdentify(attempt: IdentifyAttempt): Instant {
+        val scheduled = attempt.retry?.nextAttemptAt
+        if (scheduled != null && scheduled > attempt.now) return scheduled
+        return scheduleLadderRetry(StorageKeys.IDENTIFY_RETRY, attempt.retry, attempt.now)
+    }
+
+    @Synchronized
+    private fun eventsAreDue(): Boolean {
+        val now = clock.now()
+        val retry = queue.retryState()
+        return queue.count(now) > 0 && (retry == null || retry.nextAttemptAt <= now)
     }
 
     private fun flushEventsIfDue(): Instant? {
@@ -1330,10 +1357,14 @@ class AttriKitCore(
      * sends it to AttriKit (`POST v1/ingest/identify`) so a purchase recorded under it joins this
      * install. The id is kept across launches and sent once per install epoch.
      *
-     * - null or "" clears the stored id, as on iOS; nothing is sent, because an identify with no
-     *   identity in it is invalid.
+     * - null or "" clears the stored id, as on iOS, and sends nothing. The hashes given to
+     *   [setFunnelIdentity] stay on the device for that user's return and no request carries them until
+     *   then. [resetUser] clears both.
      * - An id of more than 256 UTF-8 bytes, or one containing '@', is refused and the id already set
      *   is unchanged: an email is not an opaque id, and a refused value must not erase a valid one.
+     * - The hashes given to [setFunnelIdentity] belong to the user id they were set with: another
+     *   user's id drops them. Hashes set before the first id, or under one of RevenueCat's anonymous
+     *   ids, are linked to the account's id that follows.
      * - Without measurement consent the id is held in memory only and nothing is sent; it is stored
      *   and sent once consent allows measurement. A denial or a revocation erases it.
      * - The send waits for first-open to be registered, as every other request about an install
@@ -1357,14 +1388,67 @@ class AttriKitCore(
             raw.toByteArray(Charsets.UTF_8).size <= MAX_USER_ID_BYTES && '@' !in raw -> raw
             else -> return
         }
-        // A backoff and its attempt count belong to the id that earned them: a different id starts
-        // from the first rung rather than waiting out the previous one's.
-        if (sanitized != userId && store.get(StorageKeys.IDENTIFY_RETRY) != null) {
-            store.write(mapOf(StorageKeys.IDENTIFY_RETRY to null))
+        // The deletion erases whoever is named until it completes.
+        if (deletionPending) return
+        changeUser { it.withUserId(sanitized) }
+    }
+
+    /// One call of the host about its user. Without measurement it is held in memory only, so that
+    /// beginMeasurement() applies it to the persisted record instead of the record being clobbered.
+    private fun changeUser(call: (UserIdentity) -> UserIdentity) {
+        val previous = user
+        user = call(previous)
+        if (!userLoaded) {
+            identityCalls += call
+            return
         }
-        userId = sanitized
-        if (!consent.allowsMeasurement || deletionPending) return
-        store.write(mapOf(StorageKeys.USER_ID to sanitized))
+        if (apiKey == null || !consent.allowsMeasurement || deletionPending) return
+        store.write(userWrites(previous))
+    }
+
+    private fun userWrites(previous: UserIdentity): Map<String, String?> {
+        val writes = user.writes().toMutableMap()
+        // A backoff and its attempt count belong to the identity that earned them: another starts from
+        // the first rung rather than waiting out the previous one's.
+        if ((userId != previous.userId || funnelIdentity != previous.presentHashes) && store.get(StorageKeys.IDENTIFY_RETRY) != null) {
+            writes[StorageKeys.IDENTIFY_RETRY] = null
+        }
+        if (user.droppedFrom(previous)) writes += waitingFirstOpenWithoutHashes()
+        return writes
+    }
+
+    /// A first-open the server has not answered must not bring back someone who has left. What the
+    /// present user gave follows in the identify after it.
+    private fun waitingFirstOpenWithoutHashes(): Map<String, String?> {
+        val waiting = store.get(StorageKeys.FIRST_OPEN_PENDING_BODY) ?: return emptyMap()
+        return mapOf(StorageKeys.FIRST_OPEN_PENDING_BODY to waiting.replace(webFirstPartyJsonPattern, ""))
+    }
+
+    /// Nobody is signed in and nothing is stored, as after a wipe.
+    private fun forgetUser() {
+        user = UserIdentity()
+        userLoaded = false
+        identityCalls.clear()
+    }
+
+    /**
+     * Forgets the signed-in user on this device: the user id and everything given to
+     * [setFunnelIdentity]. For a sign-out. Erasing is allowed in every consent state and before
+     * [start]. Nothing is sent, and the install, its attribution, its consent and its queued events
+     * are kept: [deleteData] erases what the server holds.
+     */
+    @Synchronized
+    fun resetUser() {
+        user = UserIdentity()
+        identityCalls.clear()
+        // The markers quote the id and the hashes they were written for.
+        store.write(
+            user.writes() + waitingFirstOpenWithoutHashes() + mapOf(
+                StorageKeys.IDENTIFY_DELIVERED to null,
+                StorageKeys.IDENTIFY_REFUSED to null,
+                StorageKeys.IDENTIFY_RETRY to null,
+            ),
+        )
     }
 
     /**
@@ -1423,31 +1507,17 @@ class AttriKitCore(
     @Synchronized
     private fun applySetFunnelIdentity(incoming: FunnelIdentity) {
         if (incoming.isEmpty || deletionPending) return
-        val merged = funnelIdentity.merge(incoming)
-        val changed = merged != funnelIdentity
-        funnelIdentity = merged
-        // Before start() (apiKey == null) or without measurement consent, hold hashes in memory
-        // only so beginMeasurement() merges them with any persisted record on start() instead of
-        // clobbering stored fields or persisting before start() decides consent.
-        if (apiKey == null || !consent.allowsMeasurement) return
-        val writes = mutableMapOf<String, String?>(StorageKeys.FUNNEL_IDENTITY to merged.encode())
-        if (changed && store.get(StorageKeys.IDENTIFY_RETRY) != null) {
-            writes[StorageKeys.IDENTIFY_RETRY] = null
-        }
-        store.write(writes)
+        changeUser { it.withHashes(incoming) }
     }
 
     /// Everything the SDK kept about WHO the user is and what was learned about them, dropped when
     /// consent is withdrawn. The user id, funnel hashes and the markers that quote them go
     /// together: a delivered marker left behind would keep them on disk after the user said no.
     private fun eraseUserStateOnWithdrawal() {
-        userId = null
-        funnelIdentity = FunnelIdentity()
+        forgetUser()
         deviceIdsReadEpoch = null
         store.write(
-            mapOf(
-                StorageKeys.USER_ID to null,
-                StorageKeys.FUNNEL_IDENTITY to null,
+            user.writes() + mapOf(
                 StorageKeys.IDENTIFY_DELIVERED to null,
                 StorageKeys.IDENTIFY_REFUSED to null,
                 StorageKeys.IDENTIFY_RETRY to null,
@@ -1459,7 +1529,8 @@ class AttriKitCore(
         resetAttributionState()
     }
 
-    private fun submitIdentifyIfDue(): Instant? {
+    /// [early] sends an identify its backoff would still hold. Failing then costs it no rung.
+    private fun submitIdentifyIfDue(early: Boolean): Instant? {
         val attempt = synchronized(this) {
             val key = apiKey ?: return null
             if (!consent.allowsMeasurement || deletionPending) return null
@@ -1476,7 +1547,7 @@ class AttriKitCore(
             if (store.get(StorageKeys.IDENTIFY_REFUSED) == marker) return null
             val retry = RetryState.decode(store.get(StorageKeys.IDENTIFY_RETRY))
             val now = clock.now()
-            if (retry != null && retry.nextAttemptAt > now) return retry.nextAttemptAt
+            if (retry != null && retry.nextAttemptAt > now && !early) return retry.nextAttemptAt
             IdentifyAttempt(
                 request = RequestFactory(configuration.endpoint, key, ids).post(
                     "v1/ingest/identify",
@@ -1520,15 +1591,14 @@ class AttriKitCore(
                 }
                 // The epoch race, which the same bytes outlive: retry, never refuse. 422 is in the
                 // permanent set below, so this must be asked first.
-                response != null && isUnknownInstallEpoch(response) ->
-                    scheduleLadderRetry(StorageKeys.IDENTIFY_RETRY, attempt.retry, attempt.now)
+                response != null && isUnknownInstallEpoch(response) -> retryIdentify(attempt)
                 status != null && isPermanentClientFailure(status) -> {
                     store.write(
                         mapOf(StorageKeys.IDENTIFY_REFUSED to marker, StorageKeys.IDENTIFY_RETRY to null),
                     )
                     null
                 }
-                else -> scheduleLadderRetry(StorageKeys.IDENTIFY_RETRY, attempt.retry, attempt.now)
+                else -> retryIdentify(attempt)
             }
         }
     }
@@ -1713,7 +1783,7 @@ class AttriKitCore(
 
     private fun haltForPendingDeletion() {
         deletionPending = true
-        funnelIdentity = FunnelIdentity()
+        forgetUser()
         buffered.clear()
         activeSession = null
         lastSessionEndedAt = null
@@ -1763,8 +1833,7 @@ class AttriKitCore(
         store.write(ERASED_ON_DELETION.associateWith { null })
         buffered.clear()
         identity = null
-        userId = null
-        funnelIdentity = FunnelIdentity()
+        forgetUser()
         deviceIdsReadEpoch = null
         activeSession = null
         lastSessionEndedAt = null

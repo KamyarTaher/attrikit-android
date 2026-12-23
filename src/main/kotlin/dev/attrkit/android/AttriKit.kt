@@ -104,10 +104,28 @@ object AttriKit {
      * over 256 UTF-8 bytes or containing '@' (an email is not an opaque id) is refused and the id
      * already set stays. Like the Google consent calls it may be called before [start]; the last
      * value is in force for the first identify.
+     *
+     * The values given to [setFunnelIdentity] belong to the user id they were set with. Setting
+     * another user's id drops them, so call [setUserID] first and [setFunnelIdentity] after it when
+     * someone signs in. Values set before the first user id are kept and linked to it, and so are
+     * those set under one of RevenueCat's anonymous ids when the account's id follows.
      */
     @JvmStatic
     fun setUserID(userId: String?) {
         runtime.setUserID(userId)
+    }
+
+    /**
+     * Forgets the signed-in user on this device: the user id and everything given to
+     * [setFunnelIdentity]. Call it when someone signs out. Before [start] it takes effect when
+     * [start] runs: until then nothing stored by an earlier launch is read or erased.
+     *
+     * The install, its attribution, its consent and its queued events are kept, and nothing is sent.
+     * To erase what the server holds, use [deleteData].
+     */
+    @JvmStatic
+    fun resetUser() {
+        runtime.resetUser()
     }
 
     /**

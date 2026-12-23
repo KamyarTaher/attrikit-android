@@ -1,5 +1,22 @@
 # AttriKit for Android: changes
 
+## 1.6.0 (2026-12-23)
+
+- **One user's hashes never travel with another user's id.** When a second person signed in on the same
+  device, their user id could be sent with the hashes the first had given to `setFunnelIdentity`. Those
+  values now belong to the user id they were set with, and another user's id drops them, across
+  launches too. Calls made before `start` are now applied in the order they were made. No code change
+  is needed.
+- After a sign-out, `setUserID(null)` included, no request carries the values of whoever left, a first
+  open still waiting for a connection included. They are kept on the device for that person's return.
+- A user id that could not be sent is tried again before the events recorded after it. Those events do
+  not wait when that try fails too.
+- **`AttriKit.resetUser()`** for a sign-out: it forgets the user id and those values on the device,
+  keeps the install and its attribution, and sends nothing.
+- When the signed-in user changes, call `setUserID` before `setFunnelIdentity`. Values set before the
+  first user id, or under one of RevenueCat's anonymous ids, are still linked to the account's id that
+  follows.
+
 ## 1.5.0 (2026-12-01)
 
 - **Client-side hashed funnel identity (`AttriKit.setFunnelIdentity`).** Pass optional `email`,

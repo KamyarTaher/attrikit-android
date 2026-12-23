@@ -34,12 +34,12 @@ fun interface DeletionCallback {
  * The core is built by the first job, on the worker thread, because building it reads the
  * persisted state from disk and that must not happen on the caller's (usually the main) thread.
  *
- * Five settings are different from every other call: the Google consent choices, the TCF switch,
- * the user id and funnel identity are all read by the first-open snapshot and the first identify,
- * which `core.start()` takes. A choice made before `start()`, or after it but before the worker
- * reaches it, must therefore be in force by then. Such choices are held in [pending] (last one wins
- * per field) and applied by the start job ahead of `core.start()`; once that job has drained them,
- * later choices are ordinary jobs.
+ * Some calls are different from every other: the Google consent choices, the TCF switch, the user
+ * id, funnel identity and a user reset are all read by the first-open snapshot and the first
+ * identify, which `core.start()` takes. One made before `start()`, or after it but before the worker
+ * reaches it, must therefore be in force by then. Such calls are held in [pending] and applied by the
+ * start job ahead of `core.start()`: the last Google and TCF choice, and every call about the user in
+ * the order they were made. Once that job has drained them, later calls are ordinary jobs.
  *
  * Calls that block (`attribution`) never use the single worker: a wait of seconds there would stall
  * every delivery behind it. They run on a small bounded pool and answer on the main thread.
@@ -58,10 +58,9 @@ internal class AttriKitRuntime(
     private class Pending {
         var tcfEnabled: Boolean? = null
         var google: GoogleChoice? = null
-        var userIdSet = false
-        var userId: String? = null
-        var funnelIdentity: FunnelIdentity = FunnelIdentity()
-        var pendingPhone: String? = null
+
+        /** User id, hashes and resets in call order: which hashes belong to which id depends on it. */
+        val identityCalls = mutableListOf<(AttriKitCore) -> Unit>()
     }
 
     @Volatile private var core: AttriKitCore? = null
@@ -163,10 +162,25 @@ internal class AttriKitRuntime(
 
     fun setUserID(userId: String?) {
         synchronized(lock) {
-            pending?.let { it.userIdSet = true; it.userId = userId; return }
+            pending?.let { it.identityCalls += { core -> core.setUserID(userId) }; return }
         }
         pump.submit { refreshing { core().setUserID(userId) } }
     }
+
+    fun resetUser() {
+        synchronized(lock) {
+            pending?.let {
+                // What was given before the reset is not kept until start, a raw local phone number included.
+                it.identityCalls.clear()
+                it.identityCalls += AttriKitCore::resetUser
+                return
+            }
+        }
+        pump.submit { refreshing { core().resetUser(); null } }
+    }
+
+    /** For tests: how many calls about the user wait for `start`. */
+    internal fun heldIdentityCalls(): Int = synchronized(lock) { pending?.identityCalls?.size ?: 0 }
 
     fun setFunnelIdentity(
         email: String? = null,
@@ -197,14 +211,8 @@ internal class AttriKitRuntime(
         )
         if (hashed.isEmpty && validDeferredPhone == null) return
         synchronized(lock) {
-            pending?.let { p ->
-                if (!hashed.isEmpty) {
-                    p.funnelIdentity = p.funnelIdentity.merge(hashed)
-                    if (hashed.phoneHash != null) p.pendingPhone = null
-                }
-                if (validDeferredPhone != null) {
-                    p.pendingPhone = validDeferredPhone
-                }
+            pending?.let {
+                it.identityCalls += { core -> core.setFunnelIdentity(incoming = hashed, phone = validDeferredPhone) }
                 return
             }
         }
@@ -243,10 +251,7 @@ internal class AttriKitRuntime(
         val drained = synchronized(lock) { pending.also { pending = null } } ?: return
         drained.tcfEnabled?.let(core::setTcfDataCollectionEnabled)
         drained.google?.let { apply(core, it) }
-        if (drained.userIdSet) core.setUserID(drained.userId)
-        if (!drained.funnelIdentity.isEmpty || drained.pendingPhone != null) {
-            core.setFunnelIdentity(incoming = drained.funnelIdentity, phone = drained.pendingPhone)
-        }
+        drained.identityCalls.forEach { it(core) }
     }
 
     private fun apply(core: AttriKitCore, choice: GoogleChoice) {

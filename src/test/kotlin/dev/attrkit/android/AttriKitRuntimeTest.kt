@@ -277,6 +277,37 @@ class AttriKitRuntimeTest {
     }
 
     @Test(timeout = 15_000)
+    fun callsBeforeStartKeepTheirOrderSoOneUsersHashesNeverReachTheNext() {
+        val leaving = listOf<(AttriKitRuntime) -> Unit>({ }, { it.setUserID(null) }, { it.resetUser() })
+        for (leave in leaving) {
+            val h = Harness(tcf)
+            val runtime = AttriKitRuntime()
+            runtime.setUserID("user-a")
+            // The local number waits for the core's country code, so it is the one kept raw until start.
+            runtime.setFunnelIdentity(email = "a@example.com", phone = "079 123 45 67")
+            leave(runtime)
+            runtime.setUserID("user-b")
+            runtime.start(h.factory, apiKey, ConsentState.MEASUREMENT_GRANTED)
+
+            assertTrue("no identify was sent", h.identifySeen.await(5, TimeUnit.SECONDS))
+            val body = h.identifyBodies.first()
+            assertTrue(body, body.contains("user-b"))
+            assertFalse(body, body.contains("email_hash") || body.contains("phone_hash"))
+        }
+    }
+
+    /** A local phone number waits raw for the core's country code: a sign-out must not keep it until start. */
+    @Test
+    fun aResetBeforeStartDropsWhatWasHeldForTheUser() {
+        val runtime = AttriKitRuntime()
+        runtime.setUserID("user-a")
+        runtime.setFunnelIdentity(phone = "079 123 45 67")
+        assertEquals(2, runtime.heldIdentityCalls())
+        runtime.resetUser()
+        assertEquals("the reset alone", 1, runtime.heldIdentityCalls())
+    }
+
+    @Test(timeout = 15_000)
     fun aUserIdSetRightAfterStartBeatsTheWorkerToTheFirstIdentify() {
         val h = Harness(tcf)
         val runtime = AttriKitRuntime()
